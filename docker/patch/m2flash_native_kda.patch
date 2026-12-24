@@ -1,0 +1,2008 @@
+diff --git a/megatron/core/ssm/gated_delta_net/common.py b/megatron/core/ssm/gated_delta_net/common.py
+index 9d7055cf6..f32ef3d82 100644
+--- a/megatron/core/ssm/gated_delta_net/common.py
++++ b/megatron/core/ssm/gated_delta_net/common.py
+@@ -5,6 +5,10 @@
+ # This source code is licensed under the Apache license found in the
+ # LICENSE file in the root directory of this source tree.
+ 
++# pylint: disable=unused-import
++
++import logging
++from contextlib import nullcontext
+ from dataclasses import dataclass
+ from functools import lru_cache
+ from typing import Optional, Protocol, Union
+@@ -12,11 +16,13 @@ from typing import Optional, Protocol, Union
+ import torch
+ import torch.nn as nn
+ 
+-from megatron.core.fp8_utils import get_fp8_align_size
++from megatron.core import tensor_parallel
++from megatron.core.fp8_utils import get_fp8_align_size, get_fp8_disabled_context
+ from megatron.core.inference.contexts import BaseInferenceContext
+ from megatron.core.jit import jit_fuser
+ from megatron.core.packed_seq_params import PackedSeqParams
+ from megatron.core.process_groups_config import ProcessGroupCollection
++from megatron.core.ssm.kda_layer_config import KDALayerConfig
+ from megatron.core.ssm.mamba_context_parallel import (
+     _all_to_all_cp2hp,
+     _all_to_all_hp2cp,
+@@ -67,6 +73,59 @@ __all__ = [
+     "tensor_a2a_cp2hp",
+     "tensor_a2a_hp2cp",
+ ]
++try:
++    from fla.ops.cp import build_cp_context
++except ImportError:
++    build_cp_context = None
++
++logger = logging.getLogger(__name__)
++
++
++class _TorchL2Norm(torch.autograd.Function):
++    """Match FLA's saved-output gradient without its timing-based autotuning."""
++
++    @staticmethod
++    def forward(ctx, x, eps):
++        """Normalize in FP32 and save the rounded output used by FLA's backward."""
++        x_float = x.float()
++        rstd = 1.0 / torch.sqrt((x_float * x_float).sum(dim=-1, keepdim=True) + eps)
++        y = (x_float * rstd).to(x.dtype)
++        ctx.save_for_backward(y, rstd)
++        return y
++
++    @staticmethod
++    def backward(ctx, dy):
++        """Apply the saved-output gradient formula in FP32."""
++        y, rstd = ctx.saved_tensors
++        y_float, dy_float = y.float(), dy.float()
++        dx = dy_float * rstd - (dy_float * y_float).sum(dim=-1, keepdim=True) * y_float * rstd
++        return dx.to(y.dtype), None
++
++
++def torch_l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
++    """Normalize the last dimension with FLA-compatible epsilon and dtype semantics.
++
++    Both passes compute in FP32. Backward uses the normalized output rounded to
++    the input dtype, matching FLA rather than differentiating an unrounded norm.
++    This path avoids timing-selected reduction layouts in deterministic training.
++    """
++    return _TorchL2Norm.apply(x, eps)
++
++
++def _kda_fp8_disabled(config: TransformerConfig) -> bool:
++    # Copied GDN layer configs can carry KDA settings from the stack config too.
++    return isinstance(config, KDALayerConfig) and config.kda_disable_fp8
++
++
++def _build_with_kda_fp8_disabled(fp8_config, module_spec, *args, **kwargs):
++    """Build a KDA projection without quantized parameter initialization when requested."""
++    init_context = (
++        get_fp8_disabled_context(fp8_config, is_init=True)
++        if _kda_fp8_disabled(fp8_config)
++        else nullcontext()
++    )
++    with init_context:
++        return build_module(module_spec, *args, **kwargs)
+ 
+ 
+ @dataclass
+@@ -168,6 +227,7 @@ class _GDNBase(MegatronModule):
+         # Attributes from arguments
+         self.layer_number = layer_number
+         self._pp_layer_offset = pp_layer_offset
++        self.pp_layer_offset = pp_layer_offset
+         self.is_mtp_layer = is_mtp_layer
+         self.bias = bias
+         self.conv_bias = conv_bias
+@@ -214,6 +274,7 @@ class _GDNBase(MegatronModule):
+                 f"all runtime dynamic cp_size values divide the static one and so will also divide."
+             )
+ 
++        self.num_k_heads_local_tp = self.num_key_heads // self.tp_size
+         self.num_v_heads_local_tp = self.num_value_heads // self.tp_size
+ 
+         attrs_to_check = (
+@@ -226,18 +287,22 @@ class _GDNBase(MegatronModule):
+         )
+         self._setup_variant_attrs()
+         for attr in attrs_to_check:
+-            assert hasattr(self, attr), f"Attribute {attr} for GDN is not set"
+-            assert getattr(self, attr) is not None, f"Attribute {attr} for GDN is not set"
+-        # Full input projection width: q, k, v, output gate, and variant-specific gate features.
+-        self.in_proj_dim = self.qk_dim * 2 + self.v_dim * 2 + self.in_proj_extra_dim
++            assert getattr(self, attr, None) is not None, f"Attribute {attr} for GDN is not set"
++        # Two-stage gates use separate projections; in_proj emits QKV only.
++        if getattr(self, "two_stage_gates", False):
++            self.in_proj_qkvg_dim = self.qk_dim * 2 + self.v_dim
++        else:
++            self.in_proj_qkvg_dim = self.qk_dim * 2 + self.v_dim * 2
++        self.in_proj_dim = self.in_proj_qkvg_dim + self.in_proj_extra_dim
+ 
+-        if self.config.fp8:
++        if self.config.fp8 and not _kda_fp8_disabled(self.config):
+             fp8_align_size = get_fp8_align_size(self.config.fp8_recipe)
+             assert self.in_proj_dim % fp8_align_size == 0, (
+                 "For FP8, the innermost dimension of the GDN layer "
+                 "input projection output tensor must be a multiple of 16."
+             )
+-        self.in_proj = build_module(
++        self.in_proj = _build_with_kda_fp8_disabled(
++            self.config,
+             submodules.in_proj,
+             self.hidden_size,
+             self.in_proj_dim,
+@@ -274,7 +339,9 @@ class _GDNBase(MegatronModule):
+ 
+         self.dt_bias = nn.Parameter(
+             torch.empty(
+-                self.dt_bias_dim, dtype=self.config.params_dtype, device=torch.cuda.current_device()
++                self.dt_bias_dim,
++                dtype=getattr(self, "gate_params_dtype", self.config.params_dtype),
++                device=torch.cuda.current_device(),
+             )
+         )
+         setattr(self.dt_bias, "tensor_model_parallel", True)
+@@ -282,7 +349,9 @@ class _GDNBase(MegatronModule):
+ 
+         self.A_log = nn.Parameter(
+             torch.empty(
+-                self.a_log_dim, dtype=self.config.params_dtype, device=torch.cuda.current_device()
++                self.a_log_dim,
++                dtype=getattr(self, "gate_params_dtype", self.config.params_dtype),
++                device=torch.cuda.current_device(),
+             )
+         )
+         setattr(self.A_log, "tensor_model_parallel", True)
+@@ -302,7 +371,8 @@ class _GDNBase(MegatronModule):
+             self.recompute_norm_out = "gdn_norm_out" in self.config.recompute_modules
+             self.recompute_gdn = "gdn" in self.config.recompute_modules
+ 
+-        self.out_proj = build_module(
++        self.out_proj = _build_with_kda_fp8_disabled(
++            self.config,
+             submodules.out_proj,
+             self.v_dim,
+             self.hidden_size,
+diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_delta_net/kda.py
+new file mode 100644
+index 000000000..123d7bdc1
+--- /dev/null
++++ b/megatron/core/ssm/gated_delta_net/kda.py
+@@ -0,0 +1,818 @@
++# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++
++"""Kimi Delta Attention, a channel-wise Gated DeltaNet variant."""
++
++import math
++from dataclasses import dataclass
++from functools import partial
++from typing import Optional
++
++import torch
++import torch.nn.functional as F
++
++from megatron.core import tensor_parallel
++from megatron.core.fp8_utils import get_fp8_disabled_context
++from megatron.core.inference.contexts import BaseInferenceContext
++from megatron.core.jit import jit_fuser
++from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
++from megatron.core.process_groups_config import ProcessGroupCollection
++from megatron.core.ssm.gated_delta_net.common import (
++    HAVE_FLA,
++    GatedDeltaNetSubmodules,
++    _build_with_kda_fp8_disabled,
++    _GDNBase,
++    a2a_cp_to_hp,
++    a2a_hp_to_cp,
++    build_cp_context,
++    causal_conv1d,
++    get_parameter_local_cp,
++)
++from megatron.core.ssm.kda_layer_config import KDALayerConfig
++from megatron.core.transformer.identity_op import IdentityOp
++from megatron.core.transformer.module import mark_keep_in_fp32
++from megatron.core.transformer.spec_utils import ModuleSpec
++from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx_range_push
++
++try:
++    from fla.modules.fused_norm_gate import rms_norm_gated
++    from fla.ops.kda import chunk_kda
++
++    # KDA also relies on the shared FLA convolution, normalization, and CP helpers.
++    HAVE_FLA_KDA = HAVE_FLA
++except ImportError:  # pragma: no cover
++    chunk_kda = None
++    HAVE_FLA_KDA = False
++
++
++@dataclass
++class KimiDeltaAttentionSubmodules(GatedDeltaNetSubmodules):
++    """Submodules used by Kimi Delta Attention."""
++
++    beta_proj: ModuleSpec | type = IdentityOp
++
++    # Optional low-rank decay and output gates.
++    f_a_proj: ModuleSpec | type = IdentityOp
++    f_b_proj: ModuleSpec | type = IdentityOp
++    g_a_proj: ModuleSpec | type = IdentityOp
++    g_b_proj: ModuleSpec | type = IdentityOp
++
++
++class KimiDeltaAttention(_GDNBase):
++    """Channel-wise Gated DeltaNet variant with direct Q/K/V/F/G projections.
++
++    Supports direct or two-stage gates with equal query/key and value heads.
++    Recurrent inference is not implemented.
++    """
++
++    def __init__(
++        self,
++        config: KDALayerConfig,
++        submodules: KimiDeltaAttentionSubmodules,
++        layer_number: int | None = None,
++        bias: bool = False,
++        conv_bias: bool = False,
++        conv_init: float | None = None,
++        use_qk_l2norm: bool = True,
++        A_init_range: tuple[float, float] = (1, 16),
++        pg_collection: ProcessGroupCollection | None = None,
++        *,
++        name: str | None = None,
++        cp_comm_type: str | None = None,
++        pp_layer_offset: Optional[int] = None,
++        is_mtp_layer: bool = False,
++    ) -> None:
++        config.validate_kda()
++        if not HAVE_FLA or not HAVE_FLA_KDA:  # pragma: no cover
++            raise ImportError(
++                "FLA KDA is not installed. Install flash-linear-attention with KDA support."
++            )
++
++        self.two_stage_gates = config.kda_two_stage_gates
++
++        super().__init__(
++            config=config,
++            submodules=submodules,
++            layer_number=layer_number,
++            bias=bias,
++            conv_bias=conv_bias,
++            conv_init=conv_init,
++            use_qk_l2norm=use_qk_l2norm,
++            A_init_range=A_init_range,
++            pg_collection=pg_collection,
++            name=name,
++            cp_comm_type=cp_comm_type,
++            pp_layer_offset=pp_layer_offset,
++            is_mtp_layer=is_mtp_layer,
++        )
++
++        # KDA keeps beta in a separate projection so its checkpoint layout remains
++        # independent from the direct Q/K/V/F/G projection.
++        self.beta_proj = _build_with_kda_fp8_disabled(
++            self.config,
++            submodules.beta_proj,
++            self.hidden_size,
++            self.num_key_heads,
++            config=self.config,
++            init_method=self.config.init_method,
++            gather_output=False,
++            bias=bias,
++            skip_bias_add=False,
++            is_expert=False,
++            tp_comm_buffer_name="beta_proj",
++            tp_group=self.pg_collection.tp,
++            name=(name + ".beta_proj") if name is not None else None,
++        )
++
++        # These kernel parameters participate in FP32 gate math and must remain
++        # FP32 through model casting, optimizer construction, and checkpointing.
++        mark_keep_in_fp32(self.dt_bias)
++        mark_keep_in_fp32(self.A_log)
++
++        # Low-rank gates are precomputed in FP32.
++        if self.two_stage_gates:
++            for prefix, head_dim, output_dim in (
++                ("f", self.key_head_dim, self.qk_dim),
++                ("g", self.value_head_dim, self.v_dim),
++            ):
++                a_name, b_name = f"{prefix}_a_proj", f"{prefix}_b_proj"
++                setattr(
++                    self,
++                    a_name,
++                    _build_with_kda_fp8_disabled(
++                        self.config,
++                        getattr(submodules, a_name),
++                        self.hidden_size,
++                        head_dim,
++                        config=self.config,
++                        init_method=self.config.init_method,
++                        bias=bias,
++                        skip_bias_add=False,
++                        skip_weight_param_allocation=False,
++                        parallel_mode="duplicated",
++                        name=f"{name}.{a_name}" if name is not None else None,
++                    ),
++                )
++                setattr(
++                    self,
++                    b_name,
++                    _build_with_kda_fp8_disabled(
++                        self.config,
++                        getattr(submodules, b_name),
++                        head_dim,
++                        output_dim,
++                        config=self.config,
++                        init_method=self.config.init_method,
++                        gather_output=False,
++                        bias=bias,
++                        skip_bias_add=False,
++                        is_expert=False,
++                        tp_comm_buffer_name=b_name,
++                        tp_group=self.pg_collection.tp,
++                        name=f"{name}.{b_name}" if name is not None else None,
++                    ),
++                )
++
++    def _setup_variant_attrs(self) -> None:
++        """Set KDA dimensions, projection checkpoint metadata, and kernel callable."""
++
++        self.gdn_pre_gated_delta_rule_fusion = self.config.gdn_pre_gated_delta_rule_fusion
++
++        # Channel-wise raw memory-decay gate g.
++        self.in_proj_extra_dim = self.qk_dim
++
++        # Per-section sizes (and names) of the in_proj output, local to this TP rank.
++        # Used for the CP head permutation, post-a2a split, and sharded checkpoint split.
++        self.in_proj_split_names = ["query", "key", "value", "g", "gate"]
++        self.in_proj_split_sections = (
++            self.qk_dim_local_tp,
++            self.qk_dim_local_tp,
++            self.v_dim_local_tp,
++            self.qk_dim_local_tp,
++            self.v_dim_local_tp,
++        )
++        if self.two_stage_gates:
++            self.in_proj_extra_dim = 0
++            self.in_proj_split_names = self.in_proj_split_names[:3]
++            self.in_proj_split_sections = self.in_proj_split_sections[:3]
++        self.dt_bias_dim = self.qk_dim_local_tp
++        self.a_log_dim = self.num_k_heads_local_tp
++        self.gate_params_dtype = torch.float32
++        self.gated_delta_rule = chunk_kda
++
++    def _get_feat_dim_split(self, cp_size_headwise: int) -> tuple[int, int, int]:
++        """Return KDA qkv/raw-g/output-gate split sizes for runtime headwise CP."""
++
++        return (
++            (self.qk_dim_local_tp * 2 + self.v_dim_local_tp) // cp_size_headwise,
++            self.qk_dim_local_tp // cp_size_headwise,
++            self.v_dim_local_tp // cp_size_headwise,
++        )
++
++    def _reset_dt_bias(self) -> None:
++        """Initialize the KDA channel-wise step-size bias in inverse-softplus space."""
++
++        dt_min, dt_max, dt_init_floor = 0.001, 0.1, 1e-4
++        dt = torch.exp(
++            torch.rand(self.dt_bias_dim, device=self.dt_bias.device, dtype=self.dt_bias.dtype)
++            * (math.log(dt_max) - math.log(dt_min))
++            + math.log(dt_min)
++        ).clamp(min=dt_init_floor)
++        self.dt_bias.data.copy_(dt + torch.log(-torch.expm1(-dt)))
++
++    @jit_fuser
++    def _compute_gates(
++        self,
++        A_log_local_cp: torch.Tensor,
++        dt_bias_local_cp: torch.Tensor,
++        batch: int,
++        seq_len: int,
++        *gate_feats: tuple[torch.Tensor],
++    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
++        """Shape the raw channel-wise decay gate and activate the write strength."""
++
++        # ``gate_feats`` follows the KDA pre-GDR order: raw g, then separate beta.
++        raw_g, beta = gate_feats
++        num_key_heads = A_log_local_cp.numel()
++        raw_g = raw_g.reshape(batch, seq_len, num_key_heads, self.key_head_dim)
++        beta = beta.reshape(batch, seq_len, num_key_heads).float().sigmoid()
++        return raw_g, {"beta": beta.contiguous()}
++
++    @jit_fuser
++    def _apply_gated_norm(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
++        """Apply per-head RMSNorm followed by KDA's sigmoid output gate."""
++
++        x_dtype = x.dtype
++        x = x.reshape(-1, self.value_head_dim)
++        gate = gate.reshape(-1, self.value_head_dim)
++        if self.two_stage_gates:
++            # Round only after both normalization and sigmoid gating.
++            weight = self.out_norm.weight
++            if self.config.layernorm_zero_centered_gamma:
++                weight = weight + 1
++            return rms_norm_gated(
++                x, gate, weight, None, activation="sigmoid", eps=self.config.layernorm_epsilon
++            )
++        x = self.out_norm(x)
++        return (x * torch.sigmoid(gate.float())).to(x_dtype)
++
++    def _proj(self, proj, x):
++        """Apply a projection GEMM, forcing BF16 when kda_disable_fp8 is set.
++
++        vLLM rollout keeps every KDA projection in BF16 (the checkpoint stores them
++        BF16 with no FP8 scales), so the actor must match to keep actor<->rollout
++        pearson sharp under FP8 hybrid training."""
++        if self.config.kda_disable_fp8:
++            with get_fp8_disabled_context(self.config):
++                return proj(x)
++        return proj(x)
++
++    def supports_two_stage_attention(self) -> bool:
++        """KDA currently implements only the atomic forward path."""
++        return False
++
++    def forward(
++        self,
++        hidden_states: torch.Tensor,
++        attention_mask: torch.Tensor,
++        inference_context: Optional[BaseInferenceContext] = None,
++        packed_seq_params: Optional[PackedSeqParams] = None,
++        sequence_len_offset: Optional[int] = None,
++        *,
++        pg_collection: Optional[ProcessGroupCollection] = None,
++        inference_params: Optional[BaseInferenceContext] = None,
++        **kwargs,
++    ) -> tuple[torch.Tensor, torch.Tensor | None]:
++        """Run KDA on inputs already arranged in ``config.linear_cp_layout``.
++
++        HybridStack owns layout conversion through ContextParallelLayoutManager,
++        including the packed metadata and output conversion at stack boundaries.
++        """
++
++        del attention_mask, sequence_len_offset, kwargs
++        inference_context = deprecate_inference_params(inference_context, inference_params)
++
++        active_pg_collection = pg_collection if pg_collection is not None else self.pg_collection
++        base_cp_group = active_pg_collection.cp
++        cp_group = resolve_cp_group(base_cp_group, packed_seq_params)
++        if self.config.linear_cp_mode == "chunkwise":
++            cp_group_chunkwise = cp_group
++            cp_group_headwise = None
++        elif self.config.linear_cp_mode == "headwise":
++            cp_group_chunkwise = None
++            cp_group_headwise = cp_group
++        elif cp_group.size() == 1:
++            cp_group_chunkwise = None
++            cp_group_headwise = None
++        else:
++            raise ValueError(
++                f"Unsupported linear_cp_mode {self.config.linear_cp_mode!r}; "
++                "expected 'headwise' or 'chunkwise'."
++            )
++
++        cp_size_chunkwise = cp_group_chunkwise.size() if cp_group_chunkwise is not None else 1
++        cp_size_headwise = cp_group_headwise.size() if cp_group_headwise is not None else 1
++        cp_size_runtime = cp_group.size()
++        seq_len_local, batch, _ = hidden_states.shape
++        seq_len_post_headwise = seq_len_local * self.sp_size * cp_size_headwise
++        seq_len_global = seq_len_post_headwise * cp_size_chunkwise
++
++        if inference_context is not None:
++            assert (
++                inference_context.is_static_batching()
++            ), "KimiDeltaAttention does not currently support dynamic inference batching."
++            assert not self.config.sequence_parallel
++            raise NotImplementedError("KimiDeltaAttention does not support inference for now.")
++
++        if cp_size_headwise > 1 and self.config.linear_cp_layout != "zigzag":
++            raise ValueError(
++                "KimiDeltaAttention with headwise CP requires zigzag layout. CP partition "
++                "conversion must be handled before calling KimiDeltaAttention."
++            )
++
++        if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
++            if batch != 1:
++                raise ValueError("Packed KDA expects batch dimension to be 1.")
++            if self.config.deterministic_mode or causal_conv1d is None:
++                raise ValueError(
++                    "Packed KDA requires causal_conv1d and deterministic_mode=False. "
++                    "The convolution fallback does not support sequence boundaries."
++                )
++            cu_seqlens_q = self._resolve_cu_seqlens(
++                packed_seq_params.cu_seqlens_q_padded,
++                packed_seq_params.cu_seqlens_q,
++                seq_len_global,
++                "cu_seqlens_q",
++                cp_size=cp_size_runtime,
++            )
++            cu_seqlens_kv = self._resolve_cu_seqlens(
++                packed_seq_params.cu_seqlens_kv_padded,
++                packed_seq_params.cu_seqlens_kv,
++                seq_len_global,
++                "cu_seqlens_kv",
++                cp_size=cp_size_runtime,
++            )
++            self._validate_packed_cu_seqlens(cu_seqlens_q, cu_seqlens_kv)
++        else:
++            cu_seqlens_q = None
++
++        if cp_size_chunkwise > 1:
++            if build_cp_context is None:
++                raise ImportError("KDA chunkwise CP requires FLA's fla.ops.cp.build_cp_context.")
++            if cu_seqlens_q is None:
++                # A runtime CP group can change between microbatches.  Its context embeds the
++                # communicator, so never reuse a cached SBHD context for dynamic CP metadata.
++                use_cached_context = packed_seq_params is None or packed_seq_params.cp_group is None
++                cache_key = (seq_len_global, batch)
++                cached = (
++                    self._chunkwise_cp_context_cache.get(cache_key) if use_cached_context else None
++                )
++                if cached is None:
++                    cached_cu_seqlens = (
++                        torch.arange(
++                            batch + 1, device=torch.cuda.current_device(), dtype=torch.long
++                        )
++                        * seq_len_global
++                    )
++                    cached_ctx = build_cp_context(
++                        cu_seqlens=cached_cu_seqlens,
++                        group=cp_group_chunkwise,
++                        conv1d_kernel_size=self.conv_kernel_dim,
++                    )
++                    cached = (cached_cu_seqlens, cached_ctx)
++                    if use_cached_context:
++                        self._chunkwise_cp_context_cache[cache_key] = cached
++                cu_seqlens_q, chunkwise_cp_context = cached
++            else:
++                chunkwise_cp_context = build_cp_context(
++                    cu_seqlens=cu_seqlens_q,
++                    group=cp_group_chunkwise,
++                    conv1d_kernel_size=self.conv_kernel_dim,
++                )
++        else:
++            chunkwise_cp_context = None
++
++        if self.recompute_gdn and self.training:
++
++            def _checkpointed_compute(hidden_states):
++                return self._forward_compute(
++                    hidden_states,
++                    batch,
++                    seq_len_post_headwise,
++                    cp_size_headwise,
++                    cp_group_headwise,
++                    cp_size_chunkwise,
++                    cp_group_chunkwise,
++                    cu_seqlens_q,
++                    packed_seq_params,
++                    chunkwise_cp_context,
++                )
++
++            if self.config.fp8 or self.config.fp4:
++                from megatron.core.extensions.transformer_engine import te_checkpoint
++
++                out, out_bias = te_checkpoint(
++                    _checkpointed_compute,
++                    self.config.distribute_saved_activations,
++                    tensor_parallel.random.get_cuda_rng_tracker,
++                    self.pg_collection.tp,
++                    hidden_states,
++                )
++            else:
++                out, out_bias = tensor_parallel.checkpoint(
++                    _checkpointed_compute, self.config.distribute_saved_activations, hidden_states
++                )
++        else:
++            out, out_bias = self._forward_compute(
++                hidden_states,
++                batch,
++                seq_len_post_headwise,
++                cp_size_headwise,
++                cp_group_headwise,
++                cp_size_chunkwise,
++                cp_group_chunkwise,
++                cu_seqlens_q,
++                packed_seq_params,
++                chunkwise_cp_context,
++            )
++
++        return out, out_bias
++
++    def _forward_compute(
++        self,
++        hidden_states,
++        batch,
++        seq_len_post_headwise,
++        cp_size_headwise,
++        cp_group_headwise,
++        cp_size_chunkwise,
++        cp_group_chunkwise,
++        cu_seqlens_q,
++        packed_seq_params,
++        chunkwise_cp_context,
++    ):
++        """Core KDA computation (in_proj -> conv1d -> gated_delta_rule -> norm -> out_proj)."""
++
++        # Input projections. Beta intentionally remains a separate matrix.
++        nvtx_range_push(suffix="in_proj")
++        qkvfg, _ = self._proj(self.in_proj, hidden_states)
++        beta, _ = self._proj(self.beta_proj, hidden_states)
++        nvtx_range_pop(suffix="in_proj")
++
++        qkvfg, thd_cp_a2a_inv = a2a_cp_to_hp(
++            qkvfg,
++            self.in_proj_split_sections,
++            cp_size_headwise,
++            cp_group_headwise,
++            cu_seqlens_q,
++            seq_len_post_headwise,
++            packed_seq_params,
++        )
++        beta, _ = a2a_cp_to_hp(
++            beta,
++            (self.num_k_heads_local_tp,),
++            cp_size_headwise,
++            cp_group_headwise,
++            cu_seqlens_q,
++            seq_len_post_headwise,
++            packed_seq_params,
++        )
++
++        raw_g = gate = None
++        if self.two_stage_gates:
++            f_a, _ = self._proj(self.f_a_proj, hidden_states)
++            raw_g, _ = self._proj(self.f_b_proj, f_a)
++            g_a, _ = self._proj(self.g_a_proj, hidden_states)
++            gate, _ = self._proj(self.g_b_proj, g_a)
++            raw_g, _ = a2a_cp_to_hp(
++                raw_g,
++                (self.qk_dim_local_tp,),
++                cp_size_headwise,
++                cp_group_headwise,
++                cu_seqlens_q,
++                seq_len_post_headwise,
++                packed_seq_params,
++            )
++            gate, _ = a2a_cp_to_hp(
++                gate,
++                (self.v_dim_local_tp,),
++                cp_size_headwise,
++                cp_group_headwise,
++                cu_seqlens_q,
++                seq_len_post_headwise,
++                packed_seq_params,
++            )
++
++        if self.gdn_pre_gated_delta_rule_fusion:
++            raise NotImplementedError(
++                "gdn_pre_gated_delta_rule_fusion is not implemented for KDA yet."
++            )
++
++        if cp_size_chunkwise > 1 and packed_seq_params is None and batch > 1:
++            raise ValueError(
++                "KDA chunkwise CP with SBHD inputs currently requires micro_batch_size == 1 "
++                "when cp_context is used. Use packed THD input or micro_batch_size=1."
++            )
++        if cp_size_chunkwise > 1 and (self.config.deterministic_mode or causal_conv1d is None):
++            raise NotImplementedError(
++                "KDA chunkwise CP requires the causal_conv1d path to exchange convolution "
++                "history across ranks; the deterministic/fallback convolution is not valid "
++                "for chunkwise CP."
++            )
++        if cp_size_chunkwise > 1 and self.config.gdn_conv_pad_alignment is not None:
++            raise ValueError(
++                "gdn_conv_pad_alignment is incompatible with KDA chunkwise CP. Padding "
++                "chunk-local causal-conv inputs can change later chunk numerics."
++            )
++
++        nvtx_range_push(suffix="pre_gated_delta_rule")
++        query, key, value, gate, beta, raw_g, A_log, dt_bias = self.pre_gated_delta_rule(
++            qkvfg,
++            beta,
++            batch,
++            seq_len_post_headwise,
++            cp_size_headwise,
++            cp_group_headwise,
++            cu_seqlens_q,
++            chunkwise_cp_context,
++            packed_seq_params=packed_seq_params,
++            raw_g=raw_g,
++            gate=gate,
++        )
++        kernel_inputs = {"q": query, "k": key, "v": value, "g": raw_g, "beta": beta}
++        kernel_inputs["A_log"] = A_log
++        kernel_inputs["dt_bias"] = dt_bias
++        nvtx_range_pop(suffix="pre_gated_delta_rule")
++
++        nvtx_range_push(suffix="gated_delta_rule")
++        core_attn_out, _ = self.gated_delta_rule(
++            **kernel_inputs,
++            initial_state=None,
++            output_final_state=False,
++            use_qk_l2norm_in_kernel=self.two_stage_gates and self.use_qk_l2norm,
++            use_gate_in_kernel=True,
++            safe_gate=self.config.kda_safe_gate,
++            lower_bound=self.config.kda_lower_bound,
++            cu_seqlens=cu_seqlens_q,
++            cp_context=chunkwise_cp_context,
++        )
++        nvtx_range_pop(suffix="gated_delta_rule")
++
++        if self.recompute_norm_out and self.training:
++            self.norm_out_checkpoint = tensor_parallel.CheckpointWithoutOutput()
++            norm_func = partial(
++                self._gated_norm_and_layout_restore,
++                thd_cp_a2a_inv=thd_cp_a2a_inv,
++                batch=batch,
++                seq_len=seq_len_post_headwise,
++                packed_seq_params=packed_seq_params,
++                cp_size_headwise=cp_size_headwise,
++                cp_group_headwise=cp_group_headwise,
++                cp_size_chunkwise=cp_size_chunkwise,
++                cp_group_chunkwise=cp_group_chunkwise,
++                cu_seqlens_q=cu_seqlens_q,
++            )
++            norm_out = self.norm_out_checkpoint.checkpoint(norm_func, core_attn_out, gate)
++        else:
++            norm_out = self._gated_norm_and_layout_restore(
++                core_attn_out,
++                gate,
++                thd_cp_a2a_inv,
++                batch,
++                seq_len_post_headwise,
++                packed_seq_params,
++                cp_size_headwise,
++                cp_group_headwise,
++                cp_size_chunkwise,
++                cp_group_chunkwise,
++                cu_seqlens_q,
++            )
++
++        # Output projection.
++        nvtx_range_push(suffix="out_proj")
++        out, out_bias = self._proj(self.out_proj, norm_out)
++        nvtx_range_pop(suffix="out_proj")
++
++        if self.recompute_norm_out and self.training:
++            self.norm_out_checkpoint.discard_output_and_register_recompute(out)
++
++        return out, out_bias
++
++    def _gated_norm_and_layout_restore(
++        self,
++        core_attn_out: torch.Tensor,
++        gate: torch.Tensor,
++        thd_cp_a2a_inv: torch.Tensor | None,
++        batch: int,
++        seq_len: int,
++        packed_seq_params: PackedSeqParams | None,
++        cp_size_headwise: int,
++        cp_group_headwise: torch.distributed.ProcessGroup | None,
++        cp_size_chunkwise: int,
++        cp_group_chunkwise: torch.distributed.ProcessGroup | None,
++        cu_seqlens_q: torch.Tensor | None,
++    ) -> torch.Tensor:
++        """Apply KDA's gated output norm and restore its context-parallel layout."""
++
++        nvtx_range_push(suffix="gated_norm")
++        norm_out = self._apply_gated_norm(core_attn_out, gate)
++        nvtx_range_pop(suffix="gated_norm")
++
++        norm_out = norm_out.reshape(batch, seq_len, -1)
++        norm_out = norm_out.transpose(0, 1).contiguous()
++
++        return a2a_hp_to_cp(
++            norm_out, cp_size_headwise, cp_group_headwise, packed_seq_params, thd_cp_a2a_inv
++        )
++
++    def pre_gated_delta_rule(
++        self,
++        qkvfg,
++        beta,
++        batch,
++        seq_len,
++        cp_size_headwise,
++        cp_group_headwise,
++        cu_seqlens_q=None,
++        chunkwise_cp_context=None,
++        packed_seq_params=None,
++        *,
++        raw_g=None,
++        gate=None,
++    ):
++        """Prepare QKV, output gate, beta, and raw decay tensors before KDA."""
++
++        qkvfg = qkvfg.transpose(0, 1)
++        beta = beta.transpose(0, 1)
++        if self.two_stage_gates:
++            qkv = qkvfg
++            raw_g = raw_g.transpose(0, 1)
++            gate = gate.transpose(0, 1)
++        else:
++            qkv, raw_g, gate = torch.split(
++                qkvfg, self._get_feat_dim_split(cp_size_headwise), dim=-1
++            )
++        gate = gate.reshape(batch, seq_len, -1, self.value_head_dim)
++
++        nvtx_range_push(suffix="conv1d")
++        kernel_seq_len = qkv.shape[1]
++        qkv_channels_split_sections = [
++            self.qk_dim_local_tp,
++            self.qk_dim_local_tp,
++            self.v_dim_local_tp,
++        ]
++        conv1d_weight = get_parameter_local_cp(
++            self.conv1d.weight,
++            dim=0,
++            cp_group=cp_group_headwise,
++            split_sections=qkv_channels_split_sections,
++        )
++        conv1d_bias = (
++            get_parameter_local_cp(
++                self.conv1d.bias,
++                dim=0,
++                cp_group=cp_group_headwise,
++                split_sections=qkv_channels_split_sections,
++            )
++            if self.conv_bias
++            else None
++        )
++        if self.config.deterministic_mode or causal_conv1d is None:
++            qkv = qkv.transpose(1, 2).contiguous()
++            conv_out = F.conv1d(
++                input=qkv,
++                weight=conv1d_weight,
++                bias=conv1d_bias,
++                stride=self.conv1d.stride,
++                padding=self.conv1d.padding,
++                dilation=self.conv1d.dilation,
++                groups=self.conv_dim_local_tp // cp_size_headwise,
++            )
++            qkv = self.act_fn(conv_out[..., :kernel_seq_len])
++            qkv = qkv.transpose(1, 2).contiguous()
++        else:
++            if self.activation not in ("silu", "swish"):
++                raise ValueError(f"FLA causal convolution requires SiLU, got {self.activation}.")
++            orig_seq = qkv.shape[1]
++            pad_n = 0
++            conv_input = qkv.contiguous()
++            conv_cu_seqlens = cu_seqlens_q
++            conv_cp_context = chunkwise_cp_context
++            if self.config.gdn_conv_pad_alignment is not None:
++                if packed_seq_params is None or cu_seqlens_q is None:
++                    raise ValueError(
++                        "gdn_conv_pad_alignment is only supported with packed sequence "
++                        "parameters in THD format. SBHD inputs do not need causal-conv padding."
++                    )
++                if chunkwise_cp_context is not None:
++                    raise ValueError(
++                        "gdn_conv_pad_alignment is incompatible with KDA chunkwise CP. Padding "
++                        "chunk-local causal-conv inputs can change later chunk numerics."
++                    )
++                pad_n = -orig_seq % self.config.gdn_conv_pad_alignment
++            if pad_n > 0:
++                conv_input = torch.nn.functional.pad(conv_input, (0, 0, 0, pad_n))
++                conv_cu_seqlens = cu_seqlens_q.clone()
++                conv_cu_seqlens[-1] += pad_n
++            qkv, _ = causal_conv1d(
++                x=conv_input,
++                weight=conv1d_weight.squeeze(1),
++                bias=conv1d_bias,
++                activation=self.activation,
++                initial_state=None,
++                output_final_state=False,
++                cu_seqlens=conv_cu_seqlens,
++                cp_context=conv_cp_context,
++            )
++            if pad_n > 0:
++                qkv = qkv[:, :orig_seq, :]
++        nvtx_range_pop(suffix="conv1d")
++
++        A_log_local_cp = get_parameter_local_cp(self.A_log, dim=0, cp_group=cp_group_headwise)
++        dt_bias_local_cp = get_parameter_local_cp(self.dt_bias, dim=0, cp_group=cp_group_headwise)
++
++        if self.two_stage_gates:
++            query_key, value = torch.split(
++                qkv,
++                [
++                    2 * self.qk_dim_local_tp // cp_size_headwise,
++                    self.v_dim_local_tp // cp_size_headwise,
++                ],
++                dim=-1,
++            )
++            query_key = query_key.reshape(batch, seq_len, -1, self.key_head_dim)
++            value = value.reshape(batch, seq_len, -1, self.value_head_dim)
++            query, key = query_key.chunk(2, dim=2)
++            repeat_factor = self.num_value_heads // self.num_key_heads
++            if repeat_factor > 1:
++                query = query.repeat_interleave(repeat_factor, dim=2)
++                key = key.repeat_interleave(repeat_factor, dim=2)
++            num_key_heads = A_log_local_cp.numel()
++            raw_g = raw_g.reshape(batch, seq_len, num_key_heads, self.key_head_dim)
++            beta = beta.reshape(batch, seq_len, num_key_heads).float().sigmoid()
++            return (
++                query.contiguous(),
++                key.contiguous(),
++                value.contiguous(),
++                gate,
++                beta.contiguous(),
++                raw_g.contiguous(),
++                A_log_local_cp,
++                dt_bias_local_cp,
++            )
++
++        nvtx_range_push(suffix="prepare_input_for_gated_delta_rule")
++        kernel_inputs = self._prepare_input_for_gated_delta_rule(
++            qkv,
++            gate,
++            A_log_local_cp,
++            dt_bias_local_cp,
++            batch,
++            kernel_seq_len,
++            raw_g,
++            beta,
++            cp_size_headwise=cp_size_headwise,
++        )
++        nvtx_range_pop(suffix="prepare_input_for_gated_delta_rule")
++
++        gate = kernel_inputs.pop("gate")
++
++        return (
++            kernel_inputs["q"],
++            kernel_inputs["k"],
++            kernel_inputs["v"],
++            gate,
++            kernel_inputs["beta"],
++            kernel_inputs["g"],
++            A_log_local_cp,
++            dt_bias_local_cp,
++        )
++
++    @staticmethod
++    def _validate_packed_cu_seqlens(
++        cu_seqlens_q: torch.Tensor, cu_seqlens_kv: torch.Tensor
++    ) -> None:
++        """Validate the self-attention boundary contract for packed KDA."""
++
++        if cu_seqlens_q.numel() < 2 or cu_seqlens_kv.numel() < 2:
++            raise ValueError(
++                "Packed KDA requires at least one sequence in both Q and KV boundaries."
++            )
++        if cu_seqlens_q.shape != cu_seqlens_kv.shape or not torch.equal(
++            cu_seqlens_q, cu_seqlens_kv
++        ):
++            raise ValueError(
++                "Packed KDA requires cu_seqlens_q to equal cu_seqlens_kv, "
++                f"but got shapes {tuple(cu_seqlens_q.shape)} and "
++                f"{tuple(cu_seqlens_kv.shape)}."
++            )
++
++    def backward_dw(self) -> None:
++        """Execute weight-gradient computation for all KDA projections."""
++
++        super().backward_dw()
++        self.beta_proj.backward_dw()
++        if self.two_stage_gates:
++            self.f_a_proj.backward_dw()
++            self.f_b_proj.backward_dw()
++            self.g_a_proj.backward_dw()
++            self.g_b_proj.backward_dw()
+diff --git a/megatron/core/ssm/kda_layer_config.py b/megatron/core/ssm/kda_layer_config.py
+new file mode 100644
+index 000000000..bd2b0ff83
+--- /dev/null
++++ b/megatron/core/ssm/kda_layer_config.py
+@@ -0,0 +1,82 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++
++from dataclasses import dataclass
++from typing import Optional
++
++from megatron.core.transformer.transformer_config import TransformerConfig
++
++
++@dataclass(kw_only=True)
++class KDALayerConfig(TransformerConfig):
++    """Configuration for a KDA (Kimi Delta Attention) layer in a hybrid stack."""
++
++    linear_num_value_heads: Optional[int] = 16
++    """KDA uses equal key and value head counts by default."""
++
++    kda_disable_fp8: bool = False
++    """Force KDA projections to BF16 even under FP8 training,
++    (KDA projections are BF16 in the checkpoint)."""
++
++    kda_safe_gate: bool = False
++    """Whether the KDA kernel should use bounded gate values."""
++
++    kda_lower_bound: Optional[float] = None
++    """Optional lower bound for KDA's bounded gate values."""
++
++    kda_two_stage_gates: bool = False
++    """Use low-rank f_b(f_a(x)) and g_b(g_a(x)) gates with a QKV-only input projection."""
++
++    def __post_init__(self) -> None:
++        super().__post_init__()
++        self.validate_kda()
++
++    def validate_kda(self) -> None:
++        """Validate KDA-specific dimensions, including configs copied with from_config."""
++        if self.gdn_conv_pad_alignment is not None and self.gdn_conv_pad_alignment <= 0:
++            raise ValueError(
++                "gdn_conv_pad_alignment must be positive when set for KDA, got "
++                f"{self.gdn_conv_pad_alignment}."
++            )
++        if self.kda_safe_gate and (
++            self.kda_lower_bound is None or not (-5 <= self.kda_lower_bound < 0)
++        ):
++            raise ValueError(
++                "kda_lower_bound must be in the safe range [-5, 0) when kda_safe_gate=True, "
++                f"got {self.kda_lower_bound}."
++            )
++        required_positive = (
++            "linear_conv_kernel_dim",
++            "linear_key_head_dim",
++            "linear_value_head_dim",
++            "linear_num_key_heads",
++            "linear_num_value_heads",
++        )
++        for name in required_positive:
++            value = getattr(self, name)
++            if value is None or value <= 0:
++                raise ValueError(f"{name} must be positive for KDA, got {value}.")
++        if self.linear_num_key_heads != self.linear_num_value_heads:
++            raise ValueError("KDA requires equal key and value head counts.")
++        if self.linear_key_head_dim != self.linear_value_head_dim:
++            raise ValueError("KDA requires equal key and value head dimensions.")
++        if (
++            self.context_parallel_size > 1
++            and self.linear_cp_mode == "chunkwise"
++            and self.deterministic_mode
++        ):
++            raise ValueError(
++                "KDA chunkwise context parallelism is incompatible with deterministic_mode "
++                "because the fallback convolution cannot exchange history across ranks."
++            )
++        if self.linear_num_key_heads % self.tensor_model_parallel_size != 0:
++            raise ValueError(
++                "KDA key/value head count must be divisible by tensor parallel size; "
++                f"got heads={self.linear_num_key_heads}, tp={self.tensor_model_parallel_size}."
++            )
++        if self.linear_cp_mode == "headwise":
++            tp_cp_size = self.tensor_model_parallel_size * self.context_parallel_size
++            if self.linear_num_key_heads % tp_cp_size != 0:
++                raise ValueError(
++                    "KDA headwise context parallelism requires head count divisible by TP*CP; "
++                    f"got heads={self.linear_num_key_heads}, tp_cp={tp_cp_size}."
++                )
+diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
+index ebbec3913..e1845623a 100644
+--- a/megatron/core/transformer/transformer_config.py
++++ b/megatron/core/transformer/transformer_config.py
+@@ -1,6 +1,8 @@
+ # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ 
+ import inspect
++from copy import deepcopy
++from typing import Self
+ import logging
+ import math
+ import warnings
+@@ -530,6 +532,11 @@ class TransformerConfig(ModelParallelConfig):
+     This is only valid without chunkwise CP: padding a chunk-local causal-conv input changes
+     the sequence seen by later chunks and therefore changes the GDN recurrence numerics."""
+ 
++    gdn_conv_pad_alignment: Optional[int] = None
++    """When set, pad packed GDN causal-conv inputs to this token alignment.
++    This is only valid without chunkwise CP: padding a chunk-local causal-conv input changes
++    the sequence seen by later chunks and therefore changes the GDN recurrence numerics."""
++
+     ####################
+     # initialization
+     ####################
+@@ -1590,6 +1597,24 @@ class TransformerConfig(ModelParallelConfig):
+     Same sign convention as moe_paged_stash_buffer_size_factor_cuda: positive = avg-based,
+     negative = actual-max; scale = abs(factor)."""
+ 
++    @classmethod
++    def from_config(cls, config: "TransformerConfig") -> Self:
++        """Create this config type from an existing normalized transformer config.
++
++        The source config's complete instance state is deep-copied without invoking
++        the target class's initializer or ``__post_init__``. This preserves normalized
++        values and dynamically added attributes while producing an independent config.
++
++        Args:
++            config: The transformer config to copy.
++
++        Returns:
++            An independent copy of ``config`` whose type is ``cls``.
++        """
++        new_config = cls.__new__(cls)
++        new_config.__dict__ = deepcopy(config.__dict__, {id(config): new_config})
++        return new_config
++
+     def __post_init__(self):
+         """Python dataclass method that is used to modify attributes after initialization.
+         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
+@@ -2460,6 +2485,11 @@ class TransformerConfig(ModelParallelConfig):
+             self.recompute_modules = ["core_attn"]
+ 
+         if self.recompute_granularity == "selective":
++            from megatron.core.ssm.kda_layer_config import KDALayerConfig
++
++            is_kda_variant = isinstance(self, KDALayerConfig) or (
++                self.experimental_attention_variant == "kda"
++            )
+             if len(self.recompute_modules) > 0:
+                 allowed_modules = {
+                     "core_attn",
+@@ -2492,26 +2522,30 @@ class TransformerConfig(ModelParallelConfig):
+ 
+             if (
+                 "gdn_norm_out" in self.recompute_modules
++                and not self.is_hybrid_model
++                and not is_kda_variant
+                 and not is_gated_delta_net_variant(self.experimental_attention_variant)
+             ):
+                 raise ValueError(
+                     "gdn_norm_out in recompute_modules is only supported with "
+-                    "experimental_attention_variant='gated_delta_net'."
++                    f"GDN-family layers, but got {self.experimental_attention_variant=}."
+                 )
+ 
+             if (
+                 "gdn" in self.recompute_modules
++                and not self.is_hybrid_model
++                and not is_kda_variant
+                 and not is_gated_delta_net_variant(self.experimental_attention_variant)
+             ):
+                 raise ValueError(
+-                    "gdn in recompute_modules is only supported with "
+-                    "experimental_attention_variant='gated_delta_net'."
++                    "gdn in recompute_modules is only supported with GDN-family layers, but got "
++                    f"{self.experimental_attention_variant=} and {self.is_hybrid_model=}."
+                 )
+ 
+             if "gdn" in self.recompute_modules and "gdn_norm_out" in self.recompute_modules:
+                 raise ValueError(
+                     "'gdn' and 'gdn_norm_out' in recompute_modules cannot be used together. "
+-                    "'gdn' recomputes the full GatedDeltaNet module, including gated norm."
++                    "'gdn' recomputes the full GDN-family layer, including gated norm."
+                 )
+ 
+             if "core_attn" in self.recompute_modules:
+diff --git a/tests/unit_tests/ssm/test_kda.py b/tests/unit_tests/ssm/test_kda.py
+new file mode 100644
+index 000000000..2462156c1
+--- /dev/null
++++ b/tests/unit_tests/ssm/test_kda.py
+@@ -0,0 +1,693 @@
++# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++
++import os
++from dataclasses import fields
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++from megatron.core import parallel_state
++from megatron.core.fp8_utils import get_fp8_context, is_float8tensor
++from megatron.core.models.common.embeddings.rope_utils import (
++    get_pos_emb_on_this_cp_rank as get_tensor_on_this_cp_rank,
++)
++from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
++from megatron.core.models.hybrid.layers.utils import Symbols, create_layer_config
++from megatron.core.process_groups_config import ProcessGroupCollection
++from megatron.core.ssm.gated_delta_net import HAVE_FLA_GDN2, HAVE_FLA_KDA, KimiDeltaAttention
++from megatron.core.ssm.gated_delta_net.common import _kda_fp8_disabled
++from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
++from megatron.core.ssm.kda_layer_config import KDALayerConfig
++from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
++from megatron.core.transformer import TransformerConfig
++from megatron.core.transformer.module import Float16Module
++from tests.unit_tests.test_utilities import Utils
++from tests.unit_tests.transformer.test_attention import _test_parallel_attention_correctness
++from tests.unit_tests.transformer.test_multi_latent_attention import (
++    make_test_packed_seq_params,
++    make_test_packed_seq_params_with_padding,
++)
++
++os.environ.update({"NCCL_NVLS_ENABLE": "0"})
++
++_KDA_INPUT_GRAD_ATOL = 3.2e-2
++_KDA_INPUT_GRAD_RELATIVE_L2 = 5e-3
++
++
++def _make_config(
++    tp_size: int = 1,
++    cp_size: int = 1,
++    sequence_parallel: bool = False,
++    params_dtype: torch.dtype = torch.bfloat16,
++    linear_cp_mode: str = "headwise",
++    two_stage_gates: bool = False,
++    **overrides,
++) -> KDALayerConfig:
++    settings = dict(
++        hidden_size=128,
++        num_layers=1,
++        num_attention_heads=4,
++        num_query_groups=4,
++        kv_channels=32,
++        linear_conv_kernel_dim=4,
++        linear_key_head_dim=32,
++        linear_value_head_dim=32,
++        linear_num_key_heads=4,
++        linear_num_value_heads=4,
++        kda_two_stage_gates=two_stage_gates,
++        kda_safe_gate=True,
++        kda_lower_bound=-5.0,
++        normalization="RMSNorm",
++        activation_func=F.silu,
++        add_bias_linear=False,
++        bf16=params_dtype == torch.bfloat16,
++        params_dtype=params_dtype,
++        use_cpu_initialization=True,
++        tensor_model_parallel_size=tp_size,
++        context_parallel_size=cp_size,
++        sequence_parallel=sequence_parallel,
++        linear_cp_mode=linear_cp_mode,
++        experimental_attention_variant="kda",
++        is_hybrid_model=True,
++        transformer_impl="transformer_engine",
++    )
++    settings.update(overrides)
++    return KDALayerConfig(**settings)
++
++
++def _build_kda(config: KDALayerConfig) -> KimiDeltaAttention:
++    spec = hybrid_stack_spec.submodules.kda_layer.submodules.self_attention
++    return KimiDeltaAttention(
++        config,
++        submodules=spec.submodules,
++        layer_number=1,
++        conv_init=1.0,
++        pg_collection=ProcessGroupCollection(
++            tp=parallel_state.get_tensor_model_parallel_group(),
++            cp=parallel_state.get_context_parallel_group(),
++        ),
++    ).cuda()
++
++
++def test_kda_rejects_invalid_packed_boundaries():
++    q = torch.tensor([0, 8, 16], dtype=torch.int32)
++    KimiDeltaAttention._validate_packed_cu_seqlens(q, q.clone())
++
++    with pytest.raises(ValueError, match="cu_seqlens_q to equal cu_seqlens_kv"):
++        KimiDeltaAttention._validate_packed_cu_seqlens(
++            q, torch.tensor([0, 7, 16], dtype=torch.int32)
++        )
++    with pytest.raises(ValueError, match="at least one sequence in both Q and KV"):
++        empty = torch.tensor([0], dtype=torch.int32)
++        KimiDeltaAttention._validate_packed_cu_seqlens(empty, empty.clone())
++
++
++@pytest.mark.parametrize("field", ["linear_key_head_dim", "linear_value_head_dim"])
++def test_kda_config_rejects_missing_dimensions(field):
++    with pytest.raises(ValueError, match=f"{field} must be positive"):
++        _make_config(**{field: None})
++
++
++def test_kda_config_rejects_headwise_cp_misalignment():
++    with pytest.raises(ValueError, match=r"divisible by TP\*CP"):
++        _make_config(cp_size=2, linear_num_key_heads=3, linear_num_value_heads=3)
++
++
++def test_kda_config_rejects_deterministic_chunkwise_cp():
++    with pytest.raises(ValueError, match="incompatible with deterministic_mode"):
++        _make_config(
++            cp_size=2,
++            linear_cp_mode="chunkwise",
++            linear_cp_layout="contiguous",
++            deterministic_mode=True,
++        )
++
++
++@pytest.mark.parametrize("alignment", [0, -4])
++def test_kda_config_rejects_nonpositive_conv_padding_alignment(alignment):
++    with pytest.raises(ValueError, match="gdn_conv_pad_alignment must be positive"):
++        _make_config(gdn_conv_pad_alignment=alignment)
++
++
++@pytest.mark.parametrize("lower_bound", [None, 0.0, -6.0])
++def test_kda_config_rejects_invalid_safe_gate_lower_bound(lower_bound):
++    with pytest.raises(ValueError, match="kda_lower_bound"):
++        _make_config(kda_safe_gate=True, kda_lower_bound=lower_bound)
++
++
++@pytest.mark.internal
++@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
++@pytest.mark.parametrize("two_stage_gates", [False, True])
++def test_kda_forward_backward(two_stage_gates):
++    Utils.initialize_distributed()
++    Utils.initialize_model_parallel(
++        tensor_model_parallel_size=1, pipeline_model_parallel_size=1, context_parallel_size=1
++    )
++    try:
++        model_parallel_cuda_manual_seed(123)
++        config = _make_config(two_stage_gates=two_stage_gates)
++        kda = _build_kda(config)
++        expected_splits = ["query", "key", "value"]
++        if not two_stage_gates:
++            expected_splits += ["g", "gate"]
++        assert kda.in_proj_split_names == expected_splits
++        assert kda.A_log.dtype == torch.float32
++        assert kda.dt_bias.dtype == torch.float32
++        assert getattr(kda.A_log, "keep_in_fp32", False)
++        assert getattr(kda.dt_bias, "keep_in_fp32", False)
++
++        hidden_states = torch.randn(
++            (32, 2, config.hidden_size),
++            device=torch.cuda.current_device(),
++            dtype=torch.bfloat16,
++            requires_grad=True,
++        )
++        output, bias = kda(hidden_states, None)
++        assert bias is None
++        assert output.shape == hidden_states.shape
++        assert output.dtype == hidden_states.dtype
++        output.float().square().mean().backward()
++        assert hidden_states.grad is not None
++        assert torch.isfinite(hidden_states.grad).all()
++        for name, parameter in kda.named_parameters():
++            assert parameter.grad is not None, f"missing gradient in {name}"
++            assert torch.isfinite(parameter.grad).all(), f"non-finite gradient in {name}"
++    finally:
++        Utils.destroy_model_parallel()
++
++
++@pytest.mark.internal
++@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
++def test_kda_gate_parameters_remain_fp32_after_model_cast():
++    Utils.initialize_model_parallel(1, 1)
++    try:
++        model_parallel_cuda_manual_seed(123)
++        config = _make_config(params_dtype=torch.float32)
++        kda = _build_kda(config)
++        config.bf16 = True
++        wrapped = Float16Module(config=config, module=kda)
++        assert wrapped.module.in_proj.weight.dtype == torch.bfloat16
++        assert wrapped.module.beta_proj.weight.dtype == torch.bfloat16
++        assert wrapped.module.A_log.dtype == torch.float32
++        assert wrapped.module.dt_bias.dtype == torch.float32
++    finally:
++        Utils.destroy_model_parallel()
++
++
++@pytest.mark.internal
++@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
++@pytest.mark.parametrize("two_stage_gates", [False, True])
++def test_kda_packed_matches_unpacked_cp1(two_stage_gates):
++    Utils.initialize_model_parallel(1, 1)
++    try:
++        model_parallel_cuda_manual_seed(321)
++        kda = _build_kda(_make_config(two_stage_gates=two_stage_gates))
++        unpacked = torch.randn(
++            (16, 2, kda.config.hidden_size),
++            device=torch.cuda.current_device(),
++            dtype=torch.bfloat16,
++        )
++        packed = unpacked.transpose(0, 1).contiguous().reshape(-1, 1, kda.config.hidden_size)
++        packed_seq_params = make_test_packed_seq_params(cu_seqlens=[0, 16, 32])
++
++        unpacked_output, _ = kda(unpacked, None)
++        packed_output, _ = kda(packed, None, packed_seq_params=packed_seq_params)
++        torch.testing.assert_close(
++            packed_output[:, 0],
++            unpacked_output.transpose(0, 1).reshape(-1, kda.config.hidden_size),
++            atol=5e-3,
++            rtol=5e-3,
++        )
++    finally:
++        Utils.destroy_model_parallel()
++
++
++@pytest.mark.internal
++@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
++@pytest.mark.parametrize("deterministic_mode", [False, True])
++@pytest.mark.parametrize("two_stage_gates", [False, True])
++def test_kda_rejects_packed_convolution_fallback(monkeypatch, deterministic_mode, two_stage_gates):
++    Utils.initialize_model_parallel(1, 1)
++    try:
++        model_parallel_cuda_manual_seed(321)
++        kda = _build_kda(
++            _make_config(deterministic_mode=deterministic_mode, two_stage_gates=two_stage_gates)
++        )
++        if not deterministic_mode:
++            monkeypatch.setattr("megatron.core.ssm.gated_delta_net.kda.causal_conv1d", None)
++        hidden_states = torch.randn(
++            (32, 1, kda.config.hidden_size),
++            device=torch.cuda.current_device(),
++            dtype=torch.bfloat16,
++        )
++        packed_seq_params = make_test_packed_seq_params(cu_seqlens=[0, 16, 32])
++        with pytest.raises(ValueError, match="deterministic_mode=False"):
++            kda(hidden_states, None, packed_seq_params=packed_seq_params)
++        output, _ = kda(hidden_states, None)
++        assert torch.isfinite(output).all()
++    finally:
++        Utils.destroy_model_parallel()
++
++
++@pytest.mark.internal
++@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
++@pytest.mark.parametrize("two_stage_gates", [False, True])
++@pytest.mark.parametrize("disable_fp8", [False, True])
++def test_kda_fp8_parameter_initialization(two_stage_gates, disable_fp8):
++    """KDA exclusions must preserve BF16 weights inside an enclosing FP8 init context."""
++    Utils.initialize_model_parallel(1, 1)
++    try:
++        config = _make_config(
++            two_stage_gates=two_stage_gates,
++            linear_num_key_heads=16,
++            linear_num_value_heads=16,
++            fp8="hybrid",
++            fp8_param=True,
++            kda_disable_fp8=disable_fp8,
++            use_cpu_initialization=False,
++        )
++        model_parallel_cuda_manual_seed(321)
++        reference = _build_kda(config)
++        model_parallel_cuda_manual_seed(321)
++        with get_fp8_context(config, is_init=True):
++            layer = _build_kda(config)
++
++        projections = ["in_proj", "out_proj", "beta_proj"]
++        if two_stage_gates:
++            projections += ["f_a_proj", "f_b_proj", "g_a_proj", "g_b_proj"]
++        for name in projections:
++            weight = getattr(layer, name).weight
++            assert is_float8tensor(weight) is (not disable_fp8), name
++            if disable_fp8:
++                assert weight.dtype == torch.bfloat16
++                torch.testing.assert_close(weight, getattr(reference, name).weight, atol=0, rtol=0)
++    finally:
++        Utils.destroy_model_parallel()
++
++
++@pytest.mark.internal
++@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
++@pytest.mark.parametrize("recompute_module", ["gdn_norm_out", "gdn"])
++@pytest.mark.parametrize("two_stage_gates", [False, True])
++def test_kda_selective_recompute(recompute_module, two_stage_gates):
++    Utils.initialize_model_parallel(1, 1)
++    try:
++
++        def run(module, hidden_states):
++            output, _ = module(hidden_states, None)
++            output.float().sum().backward()
++            grads = {
++                name: parameter.grad.detach().clone()
++                for name, parameter in module.named_parameters()
++                if parameter.grad is not None
++            }
++            return output.detach(), hidden_states.grad.detach().clone(), grads
++
++        base_config = _make_config(two_stage_gates=two_stage_gates)
++        recompute_config = _make_config(
++            two_stage_gates=two_stage_gates,
++            recompute_granularity="selective",
++            recompute_modules=[recompute_module],
++        )
++
++        model_parallel_cuda_manual_seed(42)
++        base_kda = _build_kda(base_config)
++        model_parallel_cuda_manual_seed(42)
++        recompute_kda = _build_kda(recompute_config)
++        recompute_kda.load_state_dict(base_kda.state_dict())
++
++        torch.manual_seed(42)
++        hidden_states = torch.randn(
++            (64, 2, base_config.hidden_size),
++            device=torch.cuda.current_device(),
++            dtype=torch.bfloat16,
++        )
++        base_input = hidden_states.detach().clone().requires_grad_(True)
++        recompute_input = hidden_states.detach().clone().requires_grad_(True)
++
++        base_output, base_input_grad, base_grads = run(base_kda, base_input)
++        recompute_output, recompute_input_grad, recompute_grads = run(
++            recompute_kda, recompute_input
++        )
++
++        assert base_kda.recompute_norm_out is False
++        assert base_kda.recompute_gdn is False
++        assert base_kda.norm_out_checkpoint is None
++        assert recompute_kda.recompute_norm_out is (recompute_module == "gdn_norm_out")
++        assert recompute_kda.recompute_gdn is (recompute_module == "gdn")
++        assert (recompute_kda.norm_out_checkpoint is not None) is (
++            recompute_module == "gdn_norm_out"
++        )
++        # The checkpointed forward runs the fused BF16 recurrence under no_grad, which can
++        # select a different reduction path from the eager forward.  Keep this to one BF16
++        # BF16 ULPs grow with the exponent; allow one ULP across the normal output range
++        # while still checking that recomputation preserves the result and input gradient.
++        recompute_tolerance = dict(atol=2e-3, rtol=1e-2)
++        torch.testing.assert_close(recompute_output, base_output, **recompute_tolerance)
++        torch.testing.assert_close(recompute_input_grad, base_input_grad, **recompute_tolerance)
++        assert recompute_grads.keys() == base_grads.keys()
++        for name in base_grads:
++            # Recomputed BF16 kernels can choose a different reduction order. Keep output and
++            # input-gradient checks bitwise while allowing only BF16-scale parameter-gradient
++            # rounding.
++            torch.testing.assert_close(
++                recompute_grads[name],
++                base_grads[name],
++                atol=2e-4,
++                rtol=5e-3,
++                msg=f"Selective recompute gradient mismatch for {name}",
++            )
++    finally:
++        Utils.destroy_model_parallel()
++
++
++@pytest.mark.internal
++@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
++@pytest.mark.parametrize("two_stage_gates", [False, True])
++@pytest.mark.skipif(Utils.world_size < 2, reason="Requires two GPUs.")
++def test_kda_cp2_packed_with_physical_padding_matches_cp1(two_stage_gates):
++    """Match CP2 packed KDA against CP1 when physical and actual boundaries differ."""
++
++    sequence_length = 32
++    micro_batch_size = 4
++    Utils.initialize_model_parallel(
++        tensor_model_parallel_size=1, pipeline_model_parallel_size=1, context_parallel_size=1
++    )
++    try:
++        packed_seq_params = make_test_packed_seq_params_with_padding(
++            cu_seqlens=[0, 30, 60, 90, 120], cu_seqlens_padded=[0, 32, 64, 96, 128]
++        )
++        torch.manual_seed(2026)
++        hidden_states_sbhd = torch.rand(
++            (sequence_length, micro_batch_size, 128),
++            device=torch.cuda.current_device(),
++            dtype=torch.bfloat16,
++        )
++        model_parallel_cuda_manual_seed(2026)
++        reference_kda = _build_kda(_make_config(cp_size=1, two_stage_gates=two_stage_gates))
++        reference_state = {
++            name: tensor.detach().clone() for name, tensor in reference_kda.state_dict().items()
++        }
++        reference_input = (
++            hidden_states_sbhd.transpose(0, 1)
++            .contiguous()
++            .view(-1, 1, hidden_states_sbhd.shape[-1])
++            .requires_grad_(True)
++        )
++        reference_output, reference_bias = reference_kda(
++            reference_input, None, packed_seq_params=packed_seq_params
++        )
++        assert reference_bias is None
++        reference_output.float().sum().backward()
++        reference_output_sbhd = (
++            reference_output.detach()
++            .view(micro_batch_size, sequence_length, -1)
++            .transpose(0, 1)
++            .contiguous()
++        )
++        reference_input_grad_sbhd = (
++            reference_input.grad.detach()
++            .view(micro_batch_size, sequence_length, -1)
++            .transpose(0, 1)
++            .contiguous()
++        )
++    finally:
++        Utils.destroy_model_parallel()
++
++    Utils.initialize_model_parallel(
++        tensor_model_parallel_size=1, pipeline_model_parallel_size=1, context_parallel_size=2
++    )
++    try:
++        model_parallel_cuda_manual_seed(2026)
++        parallel_kda = _build_kda(_make_config(cp_size=2, two_stage_gates=two_stage_gates))
++        parallel_kda.load_state_dict(reference_state)
++        cp_group = parallel_state.get_context_parallel_group()
++
++        def get_packed_tensor_on_this_cp_rank(tensor):
++            local_tensor = get_tensor_on_this_cp_rank(tensor, 0, cp_group)
++            return local_tensor.transpose(0, 1).contiguous().view(-1, 1, tensor.shape[-1])
++
++        parallel_input = get_packed_tensor_on_this_cp_rank(hidden_states_sbhd)
++        parallel_input = parallel_input.detach().requires_grad_(True)
++        parallel_output, parallel_bias = parallel_kda(
++            parallel_input, None, packed_seq_params=packed_seq_params
++        )
++        assert parallel_bias is None
++        parallel_output.float().sum().backward()
++
++        expected_output = get_packed_tensor_on_this_cp_rank(reference_output_sbhd)
++        expected_input_grad = get_packed_tensor_on_this_cp_rank(reference_input_grad_sbhd)
++        torch.testing.assert_close(parallel_output, expected_output, atol=1e-2, rtol=1e-2)
++        grad_diff = (parallel_input.grad - expected_input_grad).float()
++        relative_l2 = torch.linalg.vector_norm(grad_diff) / torch.linalg.vector_norm(
++            expected_input_grad.float()
++        ).clamp_min(1e-12)
++        assert relative_l2 < _KDA_INPUT_GRAD_RELATIVE_L2
++        # The fixed-seed CP comparison differs by at most one observed BF16 bin
++        # (0.03125) while aggregate relative L2 remains below 0.5%.
++        torch.testing.assert_close(
++            parallel_input.grad, expected_input_grad, atol=_KDA_INPUT_GRAD_ATOL, rtol=1e-2
++        )
++    finally:
++        Utils.destroy_model_parallel()
++
++
++@pytest.mark.parametrize("explicit_settings", [False, True])
++def test_kda_layer_config_preserves_settings(explicit_settings):
++    config = TransformerConfig(num_layers=1, hidden_size=128, num_attention_heads=4)
++    expected = dict(
++        kda_disable_fp8=False, kda_safe_gate=False, kda_lower_bound=None, kda_two_stage_gates=False
++    )
++    if explicit_settings:
++        expected.update(
++            kda_disable_fp8=True, kda_safe_gate=True, kda_lower_bound=-5.0, kda_two_stage_gates=True
++        )
++        # Model providers may attach per-layer settings to the stack config.
++        for name, value in expected.items():
++            setattr(config, name, value)
++
++    layer_config = create_layer_config(config, Symbols.KDA)
++
++    assert type(layer_config) is KDALayerConfig
++    assert layer_config is not config
++    assert set(expected).isdisjoint(field.name for field in fields(TransformerConfig))
++    assert set(expected) <= {field.name for field in fields(KDALayerConfig)}
++    for name, value in expected.items():
++        assert getattr(layer_config, name) == value
++
++
++def test_kda_fp8_opt_out_is_scoped_to_kda_config():
++    """A copied stack attribute must not disable FP8 for GDN layer configs."""
++    stack_config = TransformerConfig(num_layers=1, hidden_size=128, num_attention_heads=4)
++    stack_config.kda_disable_fp8 = True
++    kda_config = KDALayerConfig.from_config(stack_config)
++    gdn_config = GDNLayerConfig.from_config(stack_config)
++
++    assert _kda_fp8_disabled(kda_config)
++    assert not _kda_fp8_disabled(gdn_config)
++
++
++def _make_fp8_stack_config(two_stage_gates, **overrides):
++    settings = dict(
++        num_layers=2,
++        hidden_size=128,
++        num_attention_heads=4,
++        linear_conv_kernel_dim=4,
++        linear_key_head_dim=32,
++        linear_value_head_dim=32,
++        linear_num_key_heads=16,
++        linear_num_value_heads=16,
++        normalization="RMSNorm",
++        activation_func=F.silu,
++        params_dtype=torch.bfloat16,
++        bf16=True,
++        fp8="hybrid",
++        fp8_param=True,
++        use_cpu_initialization=False,
++        is_hybrid_model=True,
++    )
++    settings.update(overrides)
++    config = TransformerConfig(**settings)
++    config.kda_disable_fp8 = True
++    config.kda_two_stage_gates = two_stage_gates
++    return config
++
++
++def _build_copied_fp8_layer(stack_config, symbol, variant):
++    config = create_layer_config(stack_config, symbol)
++    assert config.kda_disable_fp8 is True
++    spec = getattr(hybrid_stack_spec.submodules, f"{variant}_layer").submodules.self_attention
++    return spec.module(
++        config=config,
++        submodules=spec.submodules,
++        layer_number=1,
++        pg_collection=ProcessGroupCollection(
++            tp=parallel_state.get_tensor_model_parallel_group(),
++            cp=parallel_state.get_context_parallel_group(),
++        ),
++    ).cuda()
++
++
++@pytest.mark.internal
++@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
++@pytest.mark.parametrize("two_stage_gates", [False, True])
++@pytest.mark.parametrize(
++    "gdn_variant",
++    ["gdn", pytest.param("gdn2", marks=pytest.mark.skipif(not HAVE_FLA_GDN2, reason="No GDN2"))],
++)
++def test_kda_fp8_opt_out_preserves_gdn_primary_weights(two_stage_gates, gdn_variant):
++    """Copied stack flags leave GDN/GDN2 quantized while KDA projections stay BF16."""
++    Utils.initialize_model_parallel(1, 1)
++    try:
++        model_parallel_cuda_manual_seed(123)
++        stack_config = _make_fp8_stack_config(two_stage_gates)
++        with get_fp8_context(stack_config, is_init=True):
++            gdn = _build_copied_fp8_layer(stack_config, Symbols.GDN, gdn_variant)
++            kda = _build_copied_fp8_layer(stack_config, Symbols.KDA, "kda")
++
++        for name in ("in_proj", "out_proj"):
++            assert is_float8tensor(getattr(gdn, name).weight), name
++        projections = ["in_proj", "out_proj", "beta_proj"]
++        if two_stage_gates:
++            projections += ["f_a_proj", "f_b_proj", "g_a_proj", "g_b_proj"]
++        for name in projections:
++            weight = getattr(kda, name).weight
++            assert not is_float8tensor(weight), name
++            assert weight.dtype == torch.bfloat16, name
++    finally:
++        Utils.destroy_model_parallel()
++
++
++@pytest.mark.internal
++@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
++@pytest.mark.parametrize("two_stage_gates", [False, True])
++@pytest.mark.parametrize(
++    "gdn_variant",
++    ["gdn", pytest.param("gdn2", marks=pytest.mark.skipif(not HAVE_FLA_GDN2, reason="No GDN2"))],
++)
++def test_kda_fp8_opt_out_preserves_gdn_alignment_check(two_stage_gates, gdn_variant):
++    """An inherited KDA flag cannot bypass a misaligned GDN/GDN2 in_proj assertion."""
++    Utils.initialize_model_parallel(1, 1)
++    try:
++        model_parallel_cuda_manual_seed(123)
++        stack_config = _make_fp8_stack_config(
++            two_stage_gates,
++            linear_key_head_dim=30,
++            linear_value_head_dim=30,
++            linear_num_key_heads=4,
++            linear_num_value_heads=4,
++        )
++        with get_fp8_context(stack_config, is_init=True):
++            with pytest.raises(AssertionError, match="input projection output tensor"):
++                _build_copied_fp8_layer(stack_config, Symbols.GDN, gdn_variant)
++            kda = _build_copied_fp8_layer(stack_config, Symbols.KDA, "kda")
++        assert kda.in_proj_dim % 16 != 0
++        assert not is_float8tensor(kda.in_proj.weight)
++        assert kda.in_proj.weight.dtype == torch.bfloat16
++    finally:
++        Utils.destroy_model_parallel()
++
++
++@pytest.mark.parametrize("two_stage_gates", [False, True])
++@pytest.mark.parametrize(
++    ("sequence_packing", "tp", "sp", "cp", "linear_cp_mode"),
++    [
++        (False, 2, True, 1, "headwise"),
++        (True, 1, False, 2, "headwise"),
++        (True, 2, True, 2, "headwise"),
++        (True, 1, False, 2, "chunkwise"),
++        (True, 2, True, 2, "chunkwise"),
++    ],
++)
++@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA with KDA support is not installed.")
++@pytest.mark.skipif(Utils.world_size < 4, reason="Requires four GPUs for TP2+CP2.")
++def test_parallel_kda_correctness(
++    tmp_path_dist_ckpt, sequence_packing, tp, sp, cp, linear_cp_mode, two_stage_gates, run_config
++):
++    """Reshard a TP1 checkpoint into TP/SP/CP and compare KDA forward and backward."""
++    layout = "contiguous" if linear_cp_mode == "chunkwise" else "zigzag"
++    config = _make_config(
++        two_stage_gates=two_stage_gates, linear_cp_mode=linear_cp_mode, linear_cp_layout=layout
++    )
++    _test_parallel_attention_correctness(
++        transformer_config=config,
++        transformer_layer_spec=hybrid_stack_spec.submodules.kda_layer,
++        tmp_path_dist_ckpt=tmp_path_dist_ckpt,
++        atol=1e-2,
++        rtol=1e-2,
++        # BF16 parallel reductions need a separate input-gradient tolerance, as on dev.
++        input_grad_atol=_KDA_INPUT_GRAD_ATOL,
++        input_grad_rtol=1e-2,
++        tp=tp,
++        sp=sp,
++        cp=cp,
++        seed=42,
++        sequence_length=128,
++        # Three packed sequences put the CP2 boundary inside the middle sequence.
++        micro_batch_size=3 if linear_cp_mode == "chunkwise" else 2,
++        sequence_packing=sequence_packing,
++        cp_partition_mode=layout,
++    )
++
++
++@pytest.mark.parametrize("recompute_module", ["gdn_norm_out", "gdn"])
++@pytest.mark.parametrize("variant", [None, "kda"])
++def test_kda_layer_config_accepts_recompute_modules(recompute_module, variant):
++    config = _make_config(
++        recompute_granularity="selective",
++        recompute_modules=[recompute_module],
++        experimental_attention_variant=variant,
++        is_hybrid_model=False,
++    )
++    assert config.recompute_modules == [recompute_module]
++
++
++def test_kda_layer_config_defaults():
++    config = KDALayerConfig(num_layers=1, hidden_size=128, num_attention_heads=4)
++    assert config.linear_num_key_heads == config.linear_num_value_heads == 16
++
++
++@pytest.mark.parametrize(
++    "overrides, message",
++    [
++        ({"linear_num_value_heads": 8}, "head counts"),
++        ({"linear_value_head_dim": 64}, "head dimensions"),
++    ],
++)
++def test_kda_layer_config_rejects_unequal_heads(overrides, message):
++    with pytest.raises(ValueError, match=f"equal key and value {message}"):
++        _make_config(**overrides)
++
++    # from_config preserves stack values without running __post_init__. They must
++    # still be checked before any layer parameters or process groups are built.
++    config = TransformerConfig(
++        num_layers=1,
++        hidden_size=128,
++        num_attention_heads=4,
++        linear_num_key_heads=4,
++        linear_num_value_heads=4,
++        linear_key_head_dim=32,
++        linear_value_head_dim=32,
++    )
++    for name, value in overrides.items():
++        setattr(config, name, value)
++    with pytest.raises(ValueError, match=f"equal key and value {message}"):
++        KimiDeltaAttention(create_layer_config(config, Symbols.KDA), submodules=None)
++
++
++def test_kda_recompute_modules_are_mutually_exclusive():
++    with pytest.raises(ValueError, match="cannot be used together"):
++        _make_config(recompute_granularity="selective", recompute_modules=["gdn", "gdn_norm_out"])
++
++
++@pytest.mark.parametrize("recompute_module", ["gdn_norm_out", "gdn"])
++def test_gdn_recompute_rejects_non_gdn_models(recompute_module):
++    with pytest.raises(ValueError, match="only supported with GDN-family layers"):
++        TransformerConfig(
++            num_layers=1,
++            hidden_size=128,
++            num_attention_heads=4,
++            recompute_granularity="selective",
++            recompute_modules=[recompute_module],
++        )
+diff --git a/tests/unit_tests/ssm/test_kda_gate_precision.py b/tests/unit_tests/ssm/test_kda_gate_precision.py
+new file mode 100644
+index 000000000..78bd321ce
+--- /dev/null
++++ b/tests/unit_tests/ssm/test_kda_gate_precision.py
+@@ -0,0 +1,127 @@
++# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++
++"""KDA's FP32 gate parameters must survive BF16 model construction and casting."""
++
++import pytest
++import torch
++
++from megatron.core import parallel_state
++from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
++from megatron.core.packed_seq_params import PackedSeqParams
++from megatron.core.process_groups_config import ProcessGroupCollection
++from megatron.core.ssm.gated_delta_net.kda import HAVE_FLA_KDA
++from megatron.core.ssm.kda_layer_config import KDALayerConfig
++from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
++from megatron.core.transformer.module import Float16Module
++from megatron.core.transformer.transformer_config import TransformerConfig
++from tests.unit_tests.test_utilities import Utils
++
++
++@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA KDA is not installed.")
++@pytest.mark.parametrize("variant", ["kda", "kda_direct", "gdn"])
++def test_gate_parameter_precision_through_bf16_wrapper(variant, monkeypatch):
++    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
++    try:
++        model_parallel_cuda_manual_seed(123)
++        config = TransformerConfig(
++            num_layers=1,
++            hidden_size=256,
++            num_attention_heads=2,
++            linear_num_key_heads=2,
++            linear_num_value_heads=2,
++            linear_key_head_dim=128,
++            linear_value_head_dim=128,
++            linear_conv_kernel_dim=4,
++            params_dtype=torch.bfloat16,
++            bf16=True,
++            normalization="RMSNorm",
++            activation_func=torch.nn.functional.silu,
++            perform_initialization=True,
++        )
++        if variant.startswith("kda"):
++            config = KDALayerConfig.from_config(config)
++            config.kda_two_stage_gates = variant == "kda"
++            config.kda_safe_gate = True
++            config.kda_lower_bound = -5.0
++        layer_spec = getattr(
++            hybrid_stack_spec.submodules, f"{variant.removesuffix('_direct')}_layer"
++        ).submodules.self_attention
++        layer = layer_spec.module(
++            config=config,
++            submodules=layer_spec.submodules,
++            layer_number=1,
++            pg_collection=ProcessGroupCollection(
++                tp=parallel_state.get_tensor_model_parallel_group(),
++                cp=parallel_state.get_context_parallel_group(),
++            ),
++        )
++        expected_dtype = torch.bfloat16 if variant == "gdn" else torch.float32
++        expected = {}
++        for name in ("A_log", "dt_bias"):
++            param = getattr(layer, name)
++            assert param.dtype == expected_dtype
++            with torch.no_grad():
++                param.fill_(0.12345678)
++            expected[name] = param.detach().clone()
++
++        Float16Module(config, layer)
++
++        assert layer.in_proj.weight.dtype == torch.bfloat16
++        for name, reference in expected.items():
++            param = getattr(layer, name)
++            assert param.dtype == expected_dtype
++            assert param.tensor_model_parallel is True
++            assert param.partition_dim == 0
++            torch.testing.assert_close(param, reference, rtol=0, atol=0)
++
++        if variant == "kda":
++            torch.manual_seed(42)
++            x = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
++            gate = torch.randn_like(x, requires_grad=True)
++            with torch.no_grad():
++                layer.out_norm.weight.uniform_(0.5, 1.5)
++            actual = layer._apply_gated_norm(x, gate)
++            x_fp32 = x.float()
++            expected_norm = x_fp32 * torch.rsqrt(
++                x_fp32.square().mean(dim=-1, keepdim=True) + config.layernorm_epsilon
++            )
++            expected_output = (
++                expected_norm * layer.out_norm.weight.float() * gate.float().sigmoid()
++            ).to(x.dtype)
++            assert (actual.float() - expected_output.float()).abs().mean() < 2e-5
++            actual.float().sum().backward()
++            for tensor in (x, gate, layer.out_norm.weight):
++                assert tensor.grad is not None
++                assert torch.isfinite(tensor.grad).all()
++
++        if variant.startswith("kda"):
++            gated_delta_rule = layer.gated_delta_rule
++            gate_in_kernel_calls = []
++
++            def record_gated_delta_rule(*args, **kwargs):
++                gate_in_kernel_calls.append(kwargs.get("use_gate_in_kernel"))
++                return gated_delta_rule(*args, **kwargs)
++
++            monkeypatch.setattr(layer, "gated_delta_rule", record_gated_delta_rule)
++            hidden = torch.randn(
++                260, 1, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True
++            )
++            cu_seqlens = torch.tensor([0, 129, 260], device="cuda", dtype=torch.int32)
++            packed = PackedSeqParams(
++                qkv_format="thd",
++                cu_seqlens_q=cu_seqlens,
++                cu_seqlens_kv=cu_seqlens,
++                max_seqlen_q=131,
++                max_seqlen_kv=131,
++            )
++            packed_output, _ = layer(hidden, attention_mask=None, packed_seq_params=packed)
++            separate_output = torch.cat(
++                [layer(segment, attention_mask=None)[0] for segment in hidden.split([129, 131])]
++            )
++            # Both KDA variants compute the decay gate inside the recurrence kernel.
++            assert gate_in_kernel_calls == [True, True, True]
++            torch.testing.assert_close(packed_output, separate_output, rtol=0.03, atol=0.002)
++            packed_output.float().square().mean().backward()
++            assert hidden.grad is not None and torch.isfinite(hidden.grad).all()
++    finally:
++        Utils.destroy_model_parallel()
